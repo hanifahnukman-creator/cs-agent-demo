@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Customer Service Agent Demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 16px; background: #0f172a; color: #f8fafc; }
+    .controls { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+    button { padding: 10px 18px; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; }
+    #startBtn { background: #22c55e; color: #052e16; }
+    #stopBtn { background: #ef4444; color: #fff; }
+    #stopBtn:disabled, #startBtn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .panel { background: #1e293b; border-radius: 10px; padding: 14px; height: 420px; overflow-y: auto; }
+    h3 { margin-top: 0; font-size: 14px; text-transform: uppercase; color: #94a3b8; }
+    .msg { margin-bottom: 10px; padding: 8px 10px; border-radius: 6px; font-size: 14px; }
+    .user { background: #334155; }
+    .assistant { background: #0f766e; }
+    .tool { background: #312e81; font-family: monospace; font-size: 12px; white-space: pre-wrap; }
+    #status { color: #38bdf8; font-size: 14px; }
+    .hint { color: #94a3b8; font-size: 13px; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <h2>AI Customer Service Agent (Prototype)</h2>
+  <p class="hint">Hold <strong>Spacebar</strong> to speak (mutes agent audio while held), release to let the agent reply.</p>
+  <div class="controls">
+    <button id="startBtn">Start Call</button>
+    <button id="stopBtn" disabled>End Call</button>
+    <span id="status">Idle</span>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <h3>Live Transcript</h3>
+      <div id="transcript"></div>
+    </div>
+    <div class="panel">
+      <h3>Tool Calls / Backend Log</h3>
+      <div id="toolLog"></div>
+    </div>
+  </div>
+
+  <script>
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const statusEl = document.getElementById("status");
+    const transcriptEl = document.getElementById("transcript");
+    const toolLogEl = document.getElementById("toolLog");
+
+    let ws = null;
+    let audioCtx = null;
+    let aiGain = null;
+    let micStream = null;
+    let processor = null;
+    let nextPlayTime = 0;
+    let isTalking = false;
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space" && !e.repeat && ws && ws.readyState === WebSocket.OPEN) {
+        e.preventDefault();
+        isTalking = true;
+        if (aiGain && audioCtx) {
+          aiGain.gain.value = 0;
+          nextPlayTime = audioCtx.currentTime;
+        }
+        statusEl.textContent = "Listening (Space held, audio muted)...";
+      }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "Space" && isTalking) {
+        e.preventDefault();
+        isTalking = false;
+        if (aiGain) {
+          aiGain.gain.value = 1;
+        }
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          statusEl.textContent = "Live (hold Space to talk)";
+        }
+      }
+    });
+
+    function addMsg(container, text, cls) {
+      const div = document.createElement("div");
+      div.className = `msg ${cls}`;
+      div.textContent = text;
+      container.appendChild(div);
+      container.scrollTop = container.scrollHeight;
+    }
+
+    function floatTo16BitPCM(float32Array) {
+      const buffer = new ArrayBuffer(float32Array.length * 2);
+      const view = new DataView(buffer);
+      for (let i = 0; i < float32Array.length; i++) {
+        let s = Math.max(-1, Math.min(1, float32Array[i]));
+        view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      }
+      return buffer;
+    }
+
+    function playPCM16(arrayBuffer, sampleRate = 24000) {
+      if (!audioCtx || !aiGain) return;
+      const int16 = new Int16Array(arrayBuffer);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) {
+        float32[i] = int16[i] / 0x8000;
+      }
+      const audioBuffer = audioCtx.createBuffer(1, float32.length, sampleRate);
+      audioBuffer.getChannelData(0).set(float32);
+      const src = audioCtx.createBufferSource();
+      src.buffer = audioBuffer;
+      src.connect(aiGain);
+      const now = audioCtx.currentTime;
+      if (nextPlayTime < now) nextPlayTime = now;
+      src.start(nextPlayTime);
+      nextPlayTime += audioBuffer.duration;
+    }
+
+    async function handleToolCall(fn) {
+      const args = JSON.parse(fn.arguments || "{}");
+      addMsg(toolLogEl, `CALL ${fn.name}(${JSON.stringify(args)})`, "tool");
+
+      let result;
+      try {
+        if (fn.name === "check_order_status") {
+          const res = await fetch(`/api/orders/${encodeURIComponent(args.order_id)}`);
+          result = await res.json();
+        } else if (fn.name === "create_ticket") {
+          const res = await fetch("/api/tickets", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(args),
+          });
+          result = await res.json();
+        } else if (fn.name === "escalate_to_human") {
+          const res = await fetch("/api/escalate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(args),
+          });
+          result = await res.json();
+        } else {
+          result = { error: "Unknown function" };
+        }
+      } catch (err) {
+        result = { error: String(err) };
+      }
+
+      addMsg(toolLogEl, `RESULT ${fn.name} → ${JSON.stringify(result)}`, "tool");
+
+      ws.send(JSON.stringify({
+        type: "FunctionCallResponse",
+        id: fn.id,
+        name: fn.name,
+        content: JSON.stringify(result),
+      }));
+    }
+
+    startBtn.onclick = async () => {
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      statusEl.textContent = "Connecting...";
+
+      const { key } = await (await fetch("/api/dg-key")).json();
+      if (!key) {
+        statusEl.textContent = "Missing DEEPGRAM_API_KEY in .env";
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        return;
+      }
+
+      audioCtx = new AudioContext({ sampleRate: 16000 });
+      aiGain = audioCtx.createGain();
+      aiGain.gain.value = 1;
+      aiGain.connect(audioCtx.destination);
+
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        }
+      });
+
+      ws = new WebSocket("wss://agent.deepgram.com/v1/agent/converse", ["token", key]);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        statusEl.textContent = "Sending settings...";
+        ws.send(JSON.stringify({
+          type: "Settings",
+          audio: {
+            input: { encoding: "linear16", sample_rate: 16000 },
+            output: { encoding: "linear16", sample_rate: 24000, container: "none" }
+          },
+          agent: {
+            greeting: "Hi! Thanks for calling support. How can I help you today?",
+            listen: { provider: { type: "deepgram", model: "nova-3" } },
+            speak: { provider: { type: "deepgram", model: "aura-2-thalia-en" } },
+            think: {
+              provider: { type: "open_ai", model: "gpt-4o-mini" },
+              prompt: "You are a helpful customer service agent. Keep replies short and conversational for voice. Use check_order_status for order questions using the exact order ID spoken (never guess or substitute an example ID). Never reply to partial phrases like 'give me a' or 'sec' with long follow-ups; if the user asks for a moment, reply with a brief 'Okay.' and wait. Use create_ticket to log issues. If the customer asks for a human or you cannot solve their issue, use escalate_to_human with a short reason and summary.",
+              functions: [
+                {
+                  name: "check_order_status",
+                  description: "Look up an order by exact order_id (format ORD-###).",
+                  parameters: {
+                    type: "object",
+                    properties: { order_id: { type: "string" } },
+                    required: ["order_id"]
+                  }
+                },
+                {
+                  name: "create_ticket",
+                  description: "Create a support ticket for a customer issue.",
+                  parameters: {
+                    type: "object",
+                    properties: {
+                      customer_name: { type: "string" },
+                      issue: { type: "string" },
+                      summary: { type: "string" }
+                    },
+                    required: ["customer_name", "issue", "summary"]
+                  }
+                },
+                {
+                  name: "escalate_to_human",
+                  description: "Transfer the call to a human agent with context.",
+                  parameters: {
+                    type: "object",
+                    properties: {
+                      reason: { type: "string" },
+                      summary: { type: "string" }
+                    },
+                    required: ["reason", "summary"]
+                  },
+                  defer_until_eot: true
+                }
+              ]
+            }
+          }
+        }));
+      };
+
+      ws.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          playPCM16(event.data, 24000);
+          return;
+        }
+        const msg = JSON.parse(event.data);
+        if (msg.type === "SettingsApplied") {
+          statusEl.textContent = "Live (hold Space to talk)";
+          const source = audioCtx.createMediaStreamSource(micStream);
+          processor = audioCtx.createScriptProcessor(4096, 1, 1);
+          source.connect(processor);
+          processor.connect(audioCtx.destination);
+          processor.onaudioprocess = (e) => {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            const input = e.inputBuffer.getChannelData(0);
+            if (isTalking) {
+              ws.send(floatTo16BitPCM(input));
+            } else {
+              ws.send(new ArrayBuffer(input.length * 2));
+            }
+          };
+        } else if (msg.type === "ConversationText") {
+          addMsg(transcriptEl, `${msg.role.toUpperCase()}: ${msg.content}`, msg.role);
+        } else if (msg.type === "FunctionCallRequest" && msg.functions) {
+          msg.functions.forEach(handleToolCall);
+        } else if (msg.type === "Error") {
+          statusEl.textContent = `Error: ${msg.description || msg.message}`;
+        }
+      };
+
+      ws.onerror = (err) => {
+        console.error("WS error:", err);
+      };
+
+      ws.onclose = (event) => {
+        isTalking = false;
+        statusEl.textContent = `Disconnected (${event.code}${event.reason ? `: ${event.reason}` : ""})`;
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+      };
+    };
+
+    stopBtn.onclick = () => {
+      isTalking = false;
+      if (processor) processor.disconnect();
+      if (micStream) micStream.getTracks().forEach(t => t.stop());
+      if (ws) ws.close();
+      if (audioCtx) audioCtx.close();
+    };
+  </script>
+</body>
+</html>
