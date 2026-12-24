@@ -36,8 +36,26 @@ SEED_PAYMENTS = [
     ("PAY-004", "ORD-110", "CUST-004", 199.00, "MYR", "Card", "paid", "TXN-9004", "2026-12-22T16:40:00"),
 ]
 
+SEED_INVOICES = [
+    ("INV-201", "CUST-001", "ORD-101", 89.00, "MYR", "2026-12-15", "overdue"),
+    ("INV-202", "CUST-002", "ORD-102", 389.00, "MYR", "2026-12-30", "paid"),
+    ("INV-203", "CUST-003", "ORD-103", 129.00, "MYR", "2026-12-20", "paid"),
+    ("INV-204", "CUST-004", "ORD-110", 55.00, "MYR", "2026-12-21", "overdue"),
+]
+
 VALID_TICKET_STATUSES = {"open", "in_progress", "resolved", "closed"}
 VALID_PRIORITIES = {"low", "normal", "high"}
+VALID_TASK_TYPES = {"callback", "overdue_bill", "cancellation_notice"}
+VALID_OUTCOMES = {
+    "pending",
+    "promise_to_pay",
+    "paid",
+    "acknowledged",
+    "disputed",
+    "no_answer",
+    "voicemail",
+    "opt_out",
+}
 
 
 def get_db():
@@ -72,10 +90,23 @@ def log_event(conn, event_type: str, reference_id: str | None, details: str, cal
     )
 
 
-def ensure_call_events_column(conn):
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(call_events)").fetchall()}
-    if "call_id" not in cols:
+def ensure_migrations(conn):
+    ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(call_events)").fetchall()}
+    if "call_id" not in ev_cols:
         conn.execute("ALTER TABLE call_events ADD COLUMN call_id TEXT")
+
+    out_cols = {r["name"] for r in conn.execute("PRAGMA table_info(outbound_calls)").fetchall()}
+    migrations = {
+        "task_type": "TEXT NOT NULL DEFAULT 'callback'",
+        "reference_id": "TEXT",
+        "attempt_count": "INTEGER NOT NULL DEFAULT 0",
+        "max_attempts": "INTEGER NOT NULL DEFAULT 3",
+        "outcome": "TEXT",
+        "last_attempt_at": "TEXT",
+    }
+    for col, ddl in migrations.items():
+        if col not in out_cols:
+            conn.execute(f"ALTER TABLE outbound_calls ADD COLUMN {col} {ddl}")
 
 
 def attach_payment_and_refunds(conn, order_row):
@@ -135,6 +166,19 @@ def init_db():
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS invoices (
+                invoice_id TEXT PRIMARY KEY,
+                customer_id TEXT,
+                order_id TEXT,
+                amount_due REAL NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'MYR',
+                due_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'overdue',
+                FOREIGN KEY (customer_id) REFERENCES customers (customer_id),
+                FOREIGN KEY (order_id) REFERENCES orders (order_id)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS refunds (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 refund_id TEXT UNIQUE NOT NULL,
@@ -180,9 +224,15 @@ def init_db():
                 call_id TEXT UNIQUE NOT NULL,
                 customer_name TEXT NOT NULL,
                 phone TEXT NOT NULL,
+                task_type TEXT NOT NULL DEFAULT 'callback',
+                reference_id TEXT,
                 reason TEXT NOT NULL,
                 scheduled_for TEXT,
                 status TEXT NOT NULL DEFAULT 'queued',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 3,
+                outcome TEXT,
+                last_attempt_at TEXT,
                 created_at TEXT NOT NULL
             )
         """)
@@ -196,14 +246,11 @@ def init_db():
                 created_at TEXT NOT NULL
             )
         """)
-        ensure_call_events_column(conn)
+        ensure_migrations(conn)
 
         if conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0] == 0:
             conn.executemany(
-                """
-                INSERT INTO customers (customer_id, name, phone, email, tier)
-                VALUES (?, ?, ?, ?, ?)
-                """,
+                "INSERT INTO customers (customer_id, name, phone, email, tier) VALUES (?, ?, ?, ?, ?)",
                 SEED_CUSTOMERS,
             )
 
@@ -227,6 +274,15 @@ def init_db():
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 SEED_PAYMENTS,
+            )
+
+        if conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 0:
+            conn.executemany(
+                """
+                INSERT INTO invoices (invoice_id, customer_id, order_id, amount_due, currency, due_date, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                SEED_INVOICES,
             )
 
         conn.commit()
@@ -262,6 +318,36 @@ def get_customer(query):
             conn.commit()
             return jsonify({"error": f"Customer '{query}' not found."}), 404
         log_event(conn, "CUSTOMER_LOOKUP", row["customer_id"], f"Looked up customer {row['name']}", call_id=call_id)
+        conn.commit()
+    return jsonify(dict(row))
+
+
+# --- INVOICES ---
+@app.route("/api/invoices", methods=["GET"])
+def list_invoices():
+    status_filter = (request.args.get("status") or "").strip().lower()
+    with get_db() as conn:
+        if status_filter:
+            rows = conn.execute(
+                "SELECT * FROM invoices WHERE LOWER(status) = ? ORDER BY due_date ASC",
+                (status_filter,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM invoices ORDER BY due_date ASC").fetchall()
+    return jsonify({"invoices": [dict(r) for r in rows]})
+
+
+@app.route("/api/invoices/<invoice_id>", methods=["GET"])
+def get_invoice(invoice_id):
+    inv_id = invoice_id.strip().upper()
+    call_id = get_call_id()
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM invoices WHERE UPPER(invoice_id) = ?", (inv_id,)).fetchone()
+        if not row:
+            log_event(conn, "INVOICE_LOOKUP_FAILED", inv_id, "Invoice not found", call_id=call_id)
+            conn.commit()
+            return jsonify({"error": f"Invoice '{invoice_id}' not found."}), 404
+        log_event(conn, "INVOICE_LOOKUP", row["invoice_id"], f"{row['status']} ({row['amount_due']:.2f})", call_id=call_id)
         conn.commit()
     return jsonify(dict(row))
 
@@ -314,48 +400,24 @@ def cancel_order(order_id):
             return jsonify({"error": f"Order {order_id} not found."}), 404
 
         if expected_customer_id and (row["customer_id"] or "").upper() != expected_customer_id:
-            log_event(
-                conn,
-                "ORDER_CANCEL_DENIED",
-                row["order_id"],
-                f"Ownership mismatch for {expected_customer_id}",
-                call_id=call_id,
-            )
+            log_event(conn, "ORDER_CANCEL_DENIED", row["order_id"], f"Ownership mismatch for {expected_customer_id}", call_id=call_id)
             conn.commit()
             return jsonify({"error": "Order does not belong to the specified customer."}), 403
 
         if row["status"] == "Cancelled":
             updated = conn.execute("SELECT * FROM orders WHERE order_id = ?", (row["order_id"],)).fetchone()
-            return jsonify({
-                "message": "Order is already cancelled.",
-                "order": attach_payment_and_refunds(conn, updated),
-            }), 200
+            return jsonify({"message": "Order is already cancelled.", "order": attach_payment_and_refunds(conn, updated)}), 200
 
         if not row["can_cancel"]:
-            log_event(
-                conn,
-                "ORDER_CANCEL_BLOCKED",
-                row["order_id"],
-                f"Blocked because status is '{row['status']}'",
-                call_id=call_id,
-            )
+            log_event(conn, "ORDER_CANCEL_BLOCKED", row["order_id"], f"Blocked because status is '{row['status']}'", call_id=call_id)
             conn.commit()
-            return jsonify({
-                "error": f"Order {row['order_id']} cannot be cancelled because status is '{row['status']}'.",
-                "eligible": False,
-            }), 400
+            return jsonify({"error": f"Order {row['order_id']} cannot be cancelled because status is '{row['status']}'.", "eligible": False}), 400
 
         conn.execute(
             "UPDATE orders SET status = 'Cancelled', eta = 'N/A', can_cancel = 0 WHERE order_id = ?",
             (row["order_id"],),
         )
-        log_event(
-            conn,
-            "ORDER_CANCELLED",
-            row["order_id"],
-            f"Cancelled {row['item']} (RM {row['amount']:.2f})",
-            call_id=call_id,
-        )
+        log_event(conn, "ORDER_CANCELLED", row["order_id"], f"Cancelled {row['item']} (RM {row['amount']:.2f})", call_id=call_id)
         updated = conn.execute("SELECT * FROM orders WHERE order_id = ?", (row["order_id"],)).fetchone()
         order_payload = attach_payment_and_refunds(conn, updated)
         conn.commit()
@@ -379,13 +441,7 @@ def get_payment_by_order(order_id):
         if not payment:
             return jsonify({"error": f"No payment found for {order['order_id']}."}), 404
 
-        log_event(
-            conn,
-            "PAYMENT_LOOKUP",
-            payment["payment_id"],
-            f"Order {order['order_id']} ({payment['status']})",
-            call_id=call_id,
-        )
+        log_event(conn, "PAYMENT_LOOKUP", payment["payment_id"], f"Order {order['order_id']} ({payment['status']})", call_id=call_id)
         conn.commit()
     return jsonify(dict(payment))
 
@@ -411,11 +467,7 @@ def create_refund():
             return jsonify({"error": f"No payment record for {order['order_id']}."}), 404
 
         already_refunded = conn.execute(
-            """
-            SELECT COALESCE(SUM(amount), 0.0)
-            FROM refunds
-            WHERE payment_id = ? AND status != 'rejected'
-            """,
+            "SELECT COALESCE(SUM(amount), 0.0) FROM refunds WHERE payment_id = ? AND status != 'rejected'",
             (payment["payment_id"],),
         ).fetchone()[0]
 
@@ -431,13 +483,7 @@ def create_refund():
             return jsonify({"error": "Invalid refund amount."}), 400
 
         if amount <= 0 or amount > remaining:
-            log_event(
-                conn,
-                "REFUND_INVALID",
-                order["order_id"],
-                f"Requested {amount}, remaining {remaining}",
-                call_id=call_id,
-            )
+            log_event(conn, "REFUND_INVALID", order["order_id"], f"Requested {amount}, remaining {remaining}", call_id=call_id)
             conn.commit()
             return jsonify({"error": f"Invalid refund amount. Remaining refundable balance is {remaining:.2f}."}), 400
 
@@ -456,18 +502,9 @@ def create_refund():
         if status == "approved":
             new_total_refunded = float(already_refunded) + amount
             new_pay_status = "refunded" if new_total_refunded >= float(payment["amount"]) - 1e-6 else "partially_refunded"
-            conn.execute(
-                "UPDATE payments SET status = ? WHERE payment_id = ?",
-                (new_pay_status, payment["payment_id"]),
-            )
+            conn.execute("UPDATE payments SET status = ? WHERE payment_id = ?", (new_pay_status, payment["payment_id"]))
 
-        log_event(
-            conn,
-            "REFUND_CREATED",
-            refund_id,
-            f"{order['order_id']} - {payment['currency']} {amount:.2f} ({status})",
-            call_id=call_id,
-        )
+        log_event(conn, "REFUND_CREATED", refund_id, f"{order['order_id']} - {payment['currency']} {amount:.2f} ({status})", call_id=call_id)
         updated_order = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order["order_id"],)).fetchone()
         order_payload = attach_payment_and_refunds(conn, updated_order)
         conn.commit()
@@ -513,10 +550,7 @@ def create_ticket():
     resolved_order_id = None
     with get_db() as conn:
         if raw_order_id:
-            order_row = conn.execute(
-                "SELECT order_id FROM orders WHERE normalized_id = ?",
-                (normalize_id(raw_order_id),),
-            ).fetchone()
+            order_row = conn.execute("SELECT order_id FROM orders WHERE normalized_id = ?", (normalize_id(raw_order_id),)).fetchone()
             if not order_row:
                 return jsonify({"error": f"Order '{raw_order_id}' not found."}), 404
             resolved_order_id = order_row["order_id"]
@@ -533,17 +567,19 @@ def create_ticket():
         log_event(conn, "TICKET_CREATED", ticket_id, f"{customer_name} - {issue}", call_id=call_id)
         conn.commit()
 
-    ticket = {
-        "ticket_id": ticket_id,
-        "customer_name": customer_name,
-        "order_id": resolved_order_id,
-        "priority": priority,
-        "status": "open",
-        "issue": issue,
-        "summary": summary,
-        "created_at": created_at,
-    }
-    return jsonify({"message": "Ticket created", "ticket": ticket}), 201
+    return jsonify({
+        "message": "Ticket created",
+        "ticket": {
+            "ticket_id": ticket_id,
+            "customer_name": customer_name,
+            "order_id": resolved_order_id,
+            "priority": priority,
+            "status": "open",
+            "issue": issue,
+            "summary": summary,
+            "created_at": created_at,
+        },
+    }), 201
 
 
 @app.route("/api/tickets/<ticket_id>", methods=["PATCH"])
@@ -564,17 +600,8 @@ def update_ticket(ticket_id):
         if new_priority not in VALID_PRIORITIES:
             return jsonify({"error": "Invalid priority."}), 400
 
-        conn.execute(
-            "UPDATE tickets SET status = ?, priority = ? WHERE ticket_id = ?",
-            (new_status, new_priority, existing["ticket_id"]),
-        )
-        log_event(
-            conn,
-            "TICKET_UPDATED",
-            existing["ticket_id"],
-            f"status={new_status}, priority={new_priority}",
-            call_id=call_id,
-        )
+        conn.execute("UPDATE tickets SET status = ?, priority = ? WHERE ticket_id = ?", (new_status, new_priority, existing["ticket_id"]))
+        log_event(conn, "TICKET_UPDATED", existing["ticket_id"], f"status={new_status}, priority={new_priority}", call_id=call_id)
         updated = conn.execute("SELECT * FROM tickets WHERE ticket_id = ?", (existing["ticket_id"],)).fetchone()
         conn.commit()
 
@@ -610,63 +637,153 @@ def escalate():
         log_event(conn, "ESCALATED", escalation_id, reason, call_id=call_id)
         conn.commit()
 
-    entry = {
-        "escalation_id": escalation_id,
-        "ticket_id": ticket_id,
-        "reason": reason,
-        "summary": summary,
-        "status": "queued",
-        "created_at": created_at,
-    }
     return jsonify({
         "message": "Warm transfer initiated to human support",
-        "escalation": entry,
+        "escalation": {
+            "escalation_id": escalation_id,
+            "ticket_id": ticket_id,
+            "reason": reason,
+            "summary": summary,
+            "status": "queued",
+            "created_at": created_at,
+        },
     }), 201
 
 
-# --- OUTBOUND CALLBACKS ---
+# --- OUTBOUND CALLS & TASKS ---
+@app.route("/api/callbacks", methods=["GET"])
+def list_callbacks():
+    with get_db() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM outbound_calls ORDER BY id DESC").fetchall()]
+    return jsonify({"outbound_calls": rows})
+
+
 @app.route("/api/callbacks", methods=["POST"])
 def schedule_callback():
     data = request.get_json(silent=True) or {}
     created_at = datetime.now().isoformat(timespec="seconds")
-    customer_name = data.get("customer_name", "Unknown")
+    customer_name = (data.get("customer_name") or "Unknown").strip()
     phone = (data.get("phone") or "").strip()
-    reason = data.get("reason", "Follow-up call")
-    scheduled_for = data.get("scheduled_for", "Next business day")
+    task_type = (data.get("task_type") or "callback").strip().lower()
+    reference_id = (data.get("reference_id") or "").strip().upper() or None
+    reason = (data.get("reason") or "Follow-up call").strip()
+    scheduled_for = (data.get("scheduled_for") or "Next business day").strip()
+    max_attempts = int(data.get("max_attempts") or 3)
     call_id = get_call_id()
 
     if not phone:
-        return jsonify({"error": "phone is required to schedule a callback."}), 400
+        return jsonify({"error": "phone is required to schedule an outbound call."}), 400
+    if task_type not in VALID_TASK_TYPES:
+        return jsonify({"error": f"task_type must be one of {sorted(VALID_TASK_TYPES)}."}), 400
 
     with get_db() as conn:
         next_num = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_calls").fetchone()[0]
         out_id = f"OUT-{next_num:03d}"
         conn.execute(
             """
-            INSERT INTO outbound_calls (call_id, customer_name, phone, reason, scheduled_for, status, created_at)
-            VALUES (?, ?, ?, ?, ?, 'queued', ?)
+            INSERT INTO outbound_calls (
+                call_id, customer_name, phone, task_type, reference_id, reason,
+                scheduled_for, status, attempt_count, max_attempts, outcome, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, 'pending', ?)
             """,
-            (out_id, customer_name, phone, reason, scheduled_for, created_at),
+            (out_id, customer_name, phone, task_type, reference_id, reason, scheduled_for, max_attempts, created_at),
         )
-        log_event(conn, "CALLBACK_SCHEDULED", out_id, f"{customer_name} ({phone}) - {reason}", call_id=call_id)
+        log_event(conn, "OUTBOUND_QUEUED", out_id, f"[{task_type}] {customer_name} ({phone}) - {reason}", call_id=call_id)
         conn.commit()
 
-    callback = {
-        "call_id": out_id,
-        "customer_name": customer_name,
-        "phone": phone,
-        "reason": reason,
-        "scheduled_for": scheduled_for,
-        "status": "queued",
-        "created_at": created_at,
-    }
-    return jsonify({"message": "Callback scheduled", "callback": callback}), 201
+    return jsonify({
+        "message": "Outbound task queued",
+        "callback": {
+            "call_id": out_id,
+            "customer_name": customer_name,
+            "phone": phone,
+            "task_type": task_type,
+            "reference_id": reference_id,
+            "reason": reason,
+            "scheduled_for": scheduled_for,
+            "status": "queued",
+            "attempt_count": 0,
+            "max_attempts": max_attempts,
+            "outcome": "pending",
+            "created_at": created_at,
+        },
+    }), 201
+
+
+@app.route("/api/callbacks/<call_id>/dial", methods=["POST"])
+def dial_outbound_call(call_id):
+    data = request.get_json(silent=True) or {}
+    dry_run = bool(data.get("dry_run", True))
+    out_id = call_id.strip().upper()
+    now = datetime.now().isoformat(timespec="seconds")
+
+    with get_db() as conn:
+        job = conn.execute("SELECT * FROM outbound_calls WHERE UPPER(call_id) = ?", (out_id,)).fetchone()
+        if not job:
+            return jsonify({"error": f"Outbound job '{call_id}' not found."}), 404
+        if job["outcome"] == "opt_out" or job["status"] == "do_not_call":
+            return jsonify({"error": "Customer opted out of outbound calls."}), 409
+        if job["attempt_count"] >= job["max_attempts"]:
+            return jsonify({"error": "Max call attempts reached."}), 429
+
+        next_attempt = job["attempt_count"] + 1
+        if dry_run:
+            conn.execute(
+                """
+                UPDATE outbound_calls
+                SET status = 'simulated_completed', attempt_count = ?, last_attempt_at = ?
+                WHERE call_id = ?
+                """,
+                (next_attempt, now, job["call_id"]),
+            )
+            log_event(conn, "OUTBOUND_DIAL_SIMULATED", job["call_id"], f"[{job['task_type']}] To {job['phone']} (attempt {next_attempt})")
+            updated = conn.execute("SELECT * FROM outbound_calls WHERE call_id = ?", (job["call_id"],)).fetchone()
+            conn.commit()
+            return jsonify({"message": "Simulated outbound call", "callback": dict(updated)})
+
+        twilio_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+        twilio_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+        twilio_from = os.getenv("TWILIO_FROM_NUMBER", "").strip()
+        webhook_url = os.getenv("OUTBOUND_TWIML_URL", "").strip()
+        if not (twilio_sid and twilio_token and twilio_from and webhook_url):
+            return jsonify({"error": "Live telephony env vars not configured; use dry_run=true for simulation."}), 501
+
+        return jsonify({"error": "Twilio SDK client hook ready—add client.calls.create() to enable live dialing."}), 501
+
+
+@app.route("/api/callbacks/<call_id>", methods=["PATCH"])
+def update_callback_outcome(call_id):
+    data = request.get_json(silent=True) or {}
+    out_id = call_id.strip().upper()
+    outcome = (data.get("outcome") or "").strip().lower()
+    if outcome not in VALID_OUTCOMES:
+        return jsonify({"error": f"outcome must be one of {sorted(VALID_OUTCOMES)}."}), 400
+
+    with get_db() as conn:
+        job = conn.execute("SELECT * FROM outbound_calls WHERE UPPER(call_id) = ?", (out_id,)).fetchone()
+        if not job:
+            return jsonify({"error": f"Outbound job '{call_id}' not found."}), 404
+
+        new_status = "do_not_call" if outcome == "opt_out" else ("completed" if outcome in {"paid", "promise_to_pay", "acknowledged"} else "queued")
+        conn.execute(
+            "UPDATE outbound_calls SET outcome = ?, status = ? WHERE call_id = ?",
+            (outcome, new_status, job["call_id"]),
+        )
+        if outcome == "paid" and job["reference_id"] and job["reference_id"].startswith("INV-"):
+            conn.execute("UPDATE invoices SET status = 'paid' WHERE invoice_id = ?", (job["reference_id"],))
+
+        log_event(conn, "OUTBOUND_OUTCOME", job["call_id"], f"outcome={outcome}, status={new_status}")
+        updated = conn.execute("SELECT * FROM outbound_calls WHERE call_id = ?", (job["call_id"],)).fetchone()
+        conn.commit()
+
+    return jsonify({"message": "Outbound outcome updated", "callback": dict(updated)})
 
 
 # --- DEBUG / INSPECTOR ---
 @app.route("/api/debug", methods=["GET"])
 def debug_state():
-    """Inspect all 8 SQLite tables (optionally guarded by DEBUG_API_KEY)."""
+    """Inspect SQLite tables (optionally guarded by DEBUG_API_KEY)."""
     if DEBUG_API_KEY:
         provided = request.headers.get("X-Debug-Key") or request.args.get("key") or ""
         if provided != DEBUG_API_KEY:
@@ -676,6 +793,7 @@ def debug_state():
         return jsonify({
             "customers": [dict(r) for r in conn.execute("SELECT * FROM customers ORDER BY customer_id ASC").fetchall()],
             "orders": [dict(r) for r in conn.execute("SELECT * FROM orders ORDER BY order_id ASC").fetchall()],
+            "invoices": [dict(r) for r in conn.execute("SELECT * FROM invoices ORDER BY due_date ASC").fetchall()],
             "payments": [dict(r) for r in conn.execute("SELECT * FROM payments ORDER BY payment_id ASC").fetchall()],
             "refunds": [dict(r) for r in conn.execute("SELECT * FROM refunds ORDER BY id DESC").fetchall()],
             "tickets": [dict(r) for r in conn.execute("SELECT * FROM tickets ORDER BY id DESC").fetchall()],
