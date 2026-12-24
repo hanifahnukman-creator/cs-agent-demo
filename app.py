@@ -14,17 +14,25 @@ DB_PATH = BASE_DIR / "support.db"
 app = Flask(__name__)
 CORS(app)
 
+SEED_CUSTOMERS = [
+    ("CUST-001", "Aiman", "+60123456701", "aiman@example.com", "VIP"),
+    ("CUST-002", "Siti", "+60123456702", "siti@example.com", "Standard"),
+    ("CUST-003", "Danial", "+60123456703", "danial@example.com", "Standard"),
+    ("CUST-004", "Farah", "+60123456704", "farah@example.com", "VIP"),
+]
+
 SEED_ORDERS = [
-    ("ORD-101", "Aiman", "Wireless Earbuds Pro", "Out for delivery", "Today before 6:00 PM"),
-    ("ORD-102", "Siti", "Mechanical Keyboard", "Processing at warehouse", "In 2-3 business days"),
-    ("ORD-103", "Danial", "USB-C Hub", "Delivered", "Delivered yesterday"),
-    ("ORD-110", "Farah", "Gaming Mouse", "Packed", "Tomorrow"),
+    ("ORD-101", "CUST-001", "Aiman", "Wireless Earbuds Pro", 249.00, "Out for delivery", "Today before 6:00 PM", 0),
+    ("ORD-102", "CUST-002", "Siti", "Mechanical Keyboard", 389.00, "Processing at warehouse", "In 2-3 business days", 1),
+    ("ORD-103", "CUST-003", "Danial", "USB-C Hub", 129.00, "Delivered", "Delivered yesterday", 0),
+    ("ORD-110", "CUST-004", "Farah", "Gaming Mouse", 199.00, "Packed", "Tomorrow", 1),
 ]
 
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
@@ -32,16 +40,40 @@ def normalize_id(value: str) -> str:
     return value.upper().replace(" ", "").replace("-", "")
 
 
+def log_event(conn, event_type: str, reference_id: str, details: str):
+    now = datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        """
+        INSERT INTO call_events (event_type, reference_id, details, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (event_type, reference_id, details, now),
+    )
+
+
 def init_db():
     with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS customers (
+                customer_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                phone TEXT UNIQUE NOT NULL,
+                email TEXT,
+                tier TEXT NOT NULL DEFAULT 'Standard'
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS orders (
                 order_id TEXT PRIMARY KEY,
                 normalized_id TEXT UNIQUE NOT NULL,
+                customer_id TEXT,
                 customer TEXT NOT NULL,
                 item TEXT NOT NULL,
+                amount REAL NOT NULL DEFAULT 0.0,
                 status TEXT NOT NULL,
-                eta TEXT NOT NULL
+                eta TEXT NOT NULL,
+                can_cancel INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (customer_id) REFERENCES customers (customer_id)
             )
         """)
         conn.execute("""
@@ -49,6 +81,9 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ticket_id TEXT UNIQUE NOT NULL,
                 customer_name TEXT NOT NULL,
+                order_id TEXT,
+                priority TEXT NOT NULL DEFAULT 'normal',
+                status TEXT NOT NULL DEFAULT 'open',
                 issue TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 created_at TEXT NOT NULL
@@ -58,23 +93,57 @@ def init_db():
             CREATE TABLE IF NOT EXISTS escalations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 escalation_id TEXT UNIQUE NOT NULL,
+                ticket_id TEXT,
                 reason TEXT NOT NULL,
                 summary TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (ticket_id) REFERENCES tickets (ticket_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS outbound_calls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_id TEXT UNIQUE NOT NULL,
+                customer_name TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                scheduled_for TEXT,
+                status TEXT NOT NULL DEFAULT 'queued',
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS call_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                reference_id TEXT,
+                details TEXT,
                 created_at TEXT NOT NULL
             )
         """)
 
-        count = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
-        if count == 0:
-            for order_id, customer, item, status, eta in SEED_ORDERS:
-                norm = normalize_id(order_id)
+        # Seed customers
+        if conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0] == 0:
+            conn.executemany(
+                """
+                INSERT INTO customers (customer_id, name, phone, email, tier)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                SEED_CUSTOMERS,
+            )
+
+        # Seed orders
+        if conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0:
+            for order_id, customer_id, customer, item, amount, status, eta, can_cancel in SEED_ORDERS:
                 conn.execute(
                     """
-                    INSERT INTO orders (order_id, normalized_id, customer, item, status, eta)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO orders (order_id, normalized_id, customer_id, customer, item, amount, status, eta, can_cancel)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (order_id, norm, customer, item, status, eta),
+                    (order_id, normalize_id(order_id), customer_id, customer, item, amount, status, eta, can_cancel),
                 )
+
         conn.commit()
 
 
@@ -82,18 +151,44 @@ def init_db():
 init_db()
 
 
+# --- CUSTOMERS ---
+@app.route("/api/customers", methods=["GET"])
+def list_customers():
+    with get_db() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM customers ORDER BY customer_id ASC").fetchall()
+        ]
+    return jsonify({"customers": rows})
+
+
+@app.route("/api/customers/<query>", methods=["GET"])
+def get_customer(query):
+    q = query.strip()
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM customers
+            WHERE UPPER(customer_id) = UPPER(?)
+               OR phone = ?
+               OR LOWER(name) = LOWER(?)
+            """,
+            (q, q, q),
+        ).fetchone()
+        if not row:
+            return jsonify({"error": f"Customer '{query}' not found."}), 404
+        log_event(conn, "CUSTOMER_LOOKUP", row["customer_id"], f"Looked up customer {row['name']}")
+        conn.commit()
+    return jsonify(dict(row))
+
+
+# --- ORDERS ---
 @app.route("/api/orders", methods=["GET"])
 def list_orders():
     with get_db() as conn:
         rows = [
             dict(r)
-            for r in conn.execute(
-                """
-                SELECT order_id, normalized_id, customer, item, status, eta
-                FROM orders
-                ORDER BY order_id ASC
-                """
-            ).fetchall()
+            for r in conn.execute("SELECT * FROM orders ORDER BY order_id ASC").fetchall()
         ]
     return jsonify({"orders": rows})
 
@@ -104,23 +199,55 @@ def get_order(order_id):
     with get_db() as conn:
         row = conn.execute(
             """
-            SELECT order_id, customer, item, status, eta
+            SELECT order_id, customer_id, customer, item, amount, status, eta, can_cancel
             FROM orders
             WHERE normalized_id = ?
             """,
             (cleaned,),
         ).fetchone()
-
-    if not row:
-        return jsonify({"error": f"Order {order_id} not found."}), 404
+        if not row:
+            return jsonify({"error": f"Order {order_id} not found."}), 404
+        log_event(conn, "ORDER_LOOKUP", row["order_id"], f"Status: {row['status']}")
+        conn.commit()
     return jsonify(dict(row))
 
 
+@app.route("/api/orders/<order_id>/cancel", methods=["POST"])
+def cancel_order(order_id):
+    cleaned = normalize_id(order_id)
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM orders WHERE normalized_id = ?", (cleaned,)
+        ).fetchone()
+        if not row:
+            return jsonify({"error": f"Order {order_id} not found."}), 404
+        if row["status"] == "Cancelled":
+            return jsonify({"message": "Order is already cancelled.", "order": dict(row)}), 200
+        if not row["can_cancel"]:
+            return jsonify({
+                "error": f"Order {row['order_id']} cannot be cancelled because status is '{row['status']}'.",
+                "eligible": False,
+            }), 400
+
+        conn.execute(
+            "UPDATE orders SET status = 'Cancelled', eta = 'N/A', can_cancel = 0 WHERE order_id = ?",
+            (row["order_id"],),
+        )
+        log_event(conn, "ORDER_CANCELLED", row["order_id"], f"Cancelled {row['item']} (RM {row['amount']:.2f})")
+        updated = conn.execute("SELECT * FROM orders WHERE order_id = ?", (row["order_id"],)).fetchone()
+        conn.commit()
+
+    return jsonify({"message": f"Order {row['order_id']} cancelled.", "order": dict(updated)}), 200
+
+
+# --- TICKETS ---
 @app.route("/api/tickets", methods=["POST"])
 def create_ticket():
     data = request.get_json() or {}
     created_at = datetime.now().isoformat(timespec="seconds")
     customer_name = data.get("customer_name", "Unknown")
+    order_id = data.get("order_id") or None
+    priority = data.get("priority", "normal")
     issue = data.get("issue", "")
     summary = data.get("summary", "")
 
@@ -129,16 +256,20 @@ def create_ticket():
         ticket_id = f"TKT-{next_num:03d}"
         conn.execute(
             """
-            INSERT INTO tickets (ticket_id, customer_name, issue, summary, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO tickets (ticket_id, customer_name, order_id, priority, status, issue, summary, created_at)
+            VALUES (?, ?, ?, ?, 'open', ?, ?, ?)
             """,
-            (ticket_id, customer_name, issue, summary, created_at),
+            (ticket_id, customer_name, order_id, priority, issue, summary, created_at),
         )
+        log_event(conn, "TICKET_CREATED", ticket_id, f"{customer_name} - {issue}")
         conn.commit()
 
     ticket = {
         "ticket_id": ticket_id,
         "customer_name": customer_name,
+        "order_id": order_id,
+        "priority": priority,
+        "status": "open",
         "issue": issue,
         "summary": summary,
         "created_at": created_at,
@@ -146,10 +277,12 @@ def create_ticket():
     return jsonify({"message": "Ticket created", "ticket": ticket}), 201
 
 
+# --- ESCALATIONS ---
 @app.route("/api/escalate", methods=["POST"])
 def escalate():
     data = request.get_json() or {}
     created_at = datetime.now().isoformat(timespec="seconds")
+    ticket_id = data.get("ticket_id") or None
     reason = data.get("reason", "Customer requested human agent")
     summary = data.get("summary", "")
 
@@ -158,17 +291,20 @@ def escalate():
         escalation_id = f"ESC-{next_num:03d}"
         conn.execute(
             """
-            INSERT INTO escalations (escalation_id, reason, summary, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO escalations (escalation_id, ticket_id, reason, summary, status, created_at)
+            VALUES (?, ?, ?, ?, 'queued', ?)
             """,
-            (escalation_id, reason, summary, created_at),
+            (escalation_id, ticket_id, reason, summary, created_at),
         )
+        log_event(conn, "ESCALATED", escalation_id, reason)
         conn.commit()
 
     entry = {
         "escalation_id": escalation_id,
+        "ticket_id": ticket_id,
         "reason": reason,
         "summary": summary,
+        "status": "queued",
         "created_at": created_at,
     }
     return jsonify({
@@ -177,37 +313,57 @@ def escalate():
     }), 201
 
 
+# --- OUTBOUND CALLBACKS ---
+@app.route("/api/callbacks", methods=["POST"])
+def schedule_callback():
+    data = request.get_json() or {}
+    created_at = datetime.now().isoformat(timespec="seconds")
+    customer_name = data.get("customer_name", "Unknown")
+    phone = data.get("phone", "")
+    reason = data.get("reason", "Follow-up call")
+    scheduled_for = data.get("scheduled_for", "Next business day")
+
+    if not phone:
+        return jsonify({"error": "phone is required to schedule a callback."}), 400
+
+    with get_db() as conn:
+        next_num = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_calls").fetchone()[0]
+        call_id = f"OUT-{next_num:03d}"
+        conn.execute(
+            """
+            INSERT INTO outbound_calls (call_id, customer_name, phone, reason, scheduled_for, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'queued', ?)
+            """,
+            (call_id, customer_name, phone, reason, scheduled_for, created_at),
+        )
+        log_event(conn, "CALLBACK_SCHEDULED", call_id, f"{customer_name} ({phone}) - {reason}")
+        conn.commit()
+
+    callback = {
+        "call_id": call_id,
+        "customer_name": customer_name,
+        "phone": phone,
+        "reason": reason,
+        "scheduled_for": scheduled_for,
+        "status": "queued",
+        "created_at": created_at,
+    }
+    return jsonify({"message": "Callback scheduled", "callback": callback}), 201
+
+
+# --- DEBUG / INSPECTOR ---
 @app.route("/api/debug", methods=["GET"])
 def debug_state():
-    """Quick way to inspect orders, tickets, and escalations stored in SQLite."""
+    """Inspect all 6 SQLite tables."""
     with get_db() as conn:
-        orders = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT order_id, normalized_id, customer, item, status, eta
-                FROM orders
-                ORDER BY order_id ASC
-                """
-            ).fetchall()
-        ]
-        tickets = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT ticket_id, customer_name, issue, summary, created_at FROM tickets ORDER BY id DESC"
-            ).fetchall()
-        ]
-        escalations = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT escalation_id, reason, summary, created_at FROM escalations ORDER BY id DESC"
-            ).fetchall()
-        ]
-    return jsonify({
-        "orders": orders,
-        "tickets": tickets,
-        "escalations": escalations,
-    })
+        return jsonify({
+            "customers": [dict(r) for r in conn.execute("SELECT * FROM customers ORDER BY customer_id ASC").fetchall()],
+            "orders": [dict(r) for r in conn.execute("SELECT * FROM orders ORDER BY order_id ASC").fetchall()],
+            "tickets": [dict(r) for r in conn.execute("SELECT * FROM tickets ORDER BY id DESC").fetchall()],
+            "escalations": [dict(r) for r in conn.execute("SELECT * FROM escalations ORDER BY id DESC").fetchall()],
+            "outbound_calls": [dict(r) for r in conn.execute("SELECT * FROM outbound_calls ORDER BY id DESC").fetchall()],
+            "call_events": [dict(r) for r in conn.execute("SELECT * FROM call_events ORDER BY id DESC LIMIT 50").fetchall()],
+        })
 
 
 @app.route("/")
