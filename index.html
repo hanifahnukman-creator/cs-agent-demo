@@ -23,7 +23,7 @@
 </head>
 <body>
   <h2>AI Customer Service Agent (Prototype)</h2>
-  <p class="hint">Hold <strong>Spacebar</strong> to speak (mutes agent audio while held), release to let the agent reply.</p>
+  <p class="hint">Open mic is active during the call—speak naturally and pause as needed. Headphones recommended to avoid speaker bleed.</p>
   <div class="controls">
     <button id="startBtn">Start Call</button>
     <button id="stopBtn" disabled>End Call</button>
@@ -54,32 +54,19 @@
     let micStream = null;
     let processor = null;
     let nextPlayTime = 0;
-    let isTalking = false;
+    let agentSpeakingUntil = 0;
+    let activeSources = [];
 
-    window.addEventListener("keydown", (e) => {
-      if (e.code === "Space" && !e.repeat && ws && ws.readyState === WebSocket.OPEN) {
-        e.preventDefault();
-        isTalking = true;
-        if (aiGain && audioCtx) {
-          aiGain.gain.value = 0;
-          nextPlayTime = audioCtx.currentTime;
-        }
-        statusEl.textContent = "Listening (Space held, audio muted)...";
-      }
-    });
-
-    window.addEventListener("keyup", (e) => {
-      if (e.code === "Space" && isTalking) {
-        e.preventDefault();
-        isTalking = false;
-        if (aiGain) {
-          aiGain.gain.value = 1;
-        }
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          statusEl.textContent = "Live (hold Space to talk)";
-        }
-      }
-    });
+    const PATIENT_PROMPT = [
+      "You are a calm, patient customer service agent.",
+      "Keep replies short and conversational for voice.",
+      "Wait for the user to finish their thought; brief pauses (1-2 seconds) while someone reads an order ID or checks a screen are normal—do NOT interrupt or ask 'Are you still there?' early.",
+      "Never reply to partial phrases like 'give me a' or 'sec' with long follow-ups; if the user asks for a moment, reply with a brief 'Okay.' and wait.",
+      "Use check_order_status for order questions using the exact order ID spoken (never guess or substitute an example ID).",
+      "Normalize spoken IDs like 'one zero one' or 'O R D 101' to ORD-101 without forcing unnecessary repeats unless genuinely unclear.",
+      "Use create_ticket to log issues.",
+      "If the customer asks for a human or you cannot solve their issue, use escalate_to_human with a short reason and summary."
+    ].join(" ");
 
     function addMsg(container, text, cls) {
       const div = document.createElement("div");
@@ -93,10 +80,18 @@
       const buffer = new ArrayBuffer(float32Array.length * 2);
       const view = new DataView(buffer);
       for (let i = 0; i < float32Array.length; i++) {
-        let s = Math.max(-1, Math.min(1, float32Array[i]));
+        const s = Math.max(-1, Math.min(1, float32Array[i]));
         view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
       }
       return buffer;
+    }
+
+    function stopAgentAudio() {
+      activeSources.forEach((src) => {
+        try { src.stop(); } catch (_) {}
+      });
+      activeSources = [];
+      if (audioCtx) nextPlayTime = audioCtx.currentTime;
     }
 
     function playPCM16(arrayBuffer, sampleRate = 24000) {
@@ -111,10 +106,17 @@
       const src = audioCtx.createBufferSource();
       src.buffer = audioBuffer;
       src.connect(aiGain);
+
       const now = audioCtx.currentTime;
       if (nextPlayTime < now) nextPlayTime = now;
       src.start(nextPlayTime);
       nextPlayTime += audioBuffer.duration;
+      agentSpeakingUntil = Math.max(agentSpeakingUntil, performance.now()) + audioBuffer.duration * 1000;
+
+      activeSources.push(src);
+      src.onended = () => {
+        activeSources = activeSources.filter((s) => s !== src);
+      };
     }
 
     async function handleToolCall(fn) {
@@ -149,12 +151,14 @@
 
       addMsg(toolLogEl, `RESULT ${fn.name} → ${JSON.stringify(result)}`, "tool");
 
-      ws.send(JSON.stringify({
-        type: "FunctionCallResponse",
-        id: fn.id,
-        name: fn.name,
-        content: JSON.stringify(result),
-      }));
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: "FunctionCallResponse",
+          id: fn.id,
+          name: fn.name,
+          content: JSON.stringify(result),
+        }));
+      }
     }
 
     startBtn.onclick = async () => {
@@ -164,7 +168,7 @@
 
       const { key } = await (await fetch("/api/dg-key")).json();
       if (!key) {
-        statusEl.textContent = "Missing DEEPGRAM_API_KEY in .env";
+        statusEl.textContent = "Missing DEEPGRAM_API_KEY in environment";
         startBtn.disabled = false;
         stopBtn.disabled = true;
         return;
@@ -174,12 +178,14 @@
       aiGain = audioCtx.createGain();
       aiGain.gain.value = 1;
       aiGain.connect(audioCtx.destination);
+      nextPlayTime = audioCtx.currentTime;
 
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
+          channelCount: 1,
         }
       });
 
@@ -200,7 +206,7 @@
             speak: { provider: { type: "deepgram", model: "aura-2-thalia-en" } },
             think: {
               provider: { type: "open_ai", model: "gpt-4o-mini" },
-              prompt: "You are a helpful customer service agent. Keep replies short and conversational for voice. Use check_order_status for order questions using the exact order ID spoken (never guess or substitute an example ID). Never reply to partial phrases like 'give me a' or 'sec' with long follow-ups; if the user asks for a moment, reply with a brief 'Okay.' and wait. Use create_ticket to log issues. If the customer asks for a human or you cannot solve their issue, use escalate_to_human with a short reason and summary.",
+              prompt: PATIENT_PROMPT,
               functions: [
                 {
                   name: "check_order_status",
@@ -250,7 +256,7 @@
         }
         const msg = JSON.parse(event.data);
         if (msg.type === "SettingsApplied") {
-          statusEl.textContent = "Live (hold Space to talk)";
+          statusEl.textContent = "Live (open mic — speak naturally)";
           const source = audioCtx.createMediaStreamSource(micStream);
           processor = audioCtx.createScriptProcessor(4096, 1, 1);
           source.connect(processor);
@@ -258,12 +264,13 @@
           processor.onaudioprocess = (e) => {
             if (!ws || ws.readyState !== WebSocket.OPEN) return;
             const input = e.inputBuffer.getChannelData(0);
-            if (isTalking) {
-              ws.send(floatTo16BitPCM(input));
-            } else {
-              ws.send(new ArrayBuffer(input.length * 2));
-            }
+            ws.send(floatTo16BitPCM(input));
           };
+        } else if (msg.type === "UserStartedSpeaking") {
+          // Grace period ignores brief blips right as the agent starts speaking
+          if (performance.now() - (agentSpeakingUntil - 1200) > 600) {
+            stopAgentAudio();
+          }
         } else if (msg.type === "ConversationText") {
           addMsg(transcriptEl, `${msg.role.toUpperCase()}: ${msg.content}`, msg.role);
         } else if (msg.type === "FunctionCallRequest" && msg.functions) {
@@ -278,7 +285,7 @@
       };
 
       ws.onclose = (event) => {
-        isTalking = false;
+        stopAgentAudio();
         statusEl.textContent = `Disconnected (${event.code}${event.reason ? `: ${event.reason}` : ""})`;
         startBtn.disabled = false;
         stopBtn.disabled = true;
@@ -286,9 +293,9 @@
     };
 
     stopBtn.onclick = () => {
-      isTalking = false;
+      stopAgentAudio();
       if (processor) processor.disconnect();
-      if (micStream) micStream.getTracks().forEach(t => t.stop());
+      if (micStream) micStream.getTracks().forEach((t) => t.stop());
       if (ws) ws.close();
       if (audioCtx) audioCtx.close();
     };
