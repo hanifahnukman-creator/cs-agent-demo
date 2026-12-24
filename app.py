@@ -28,6 +28,13 @@ SEED_ORDERS = [
     ("ORD-110", "CUST-004", "Farah", "Gaming Mouse", 199.00, "Packed", "Tomorrow", 1),
 ]
 
+SEED_PAYMENTS = [
+    ("PAY-001", "ORD-101", "CUST-001", 249.00, "MYR", "Card", "paid", "TXN-9001", "2026-12-20T10:15:00"),
+    ("PAY-002", "ORD-102", "CUST-002", 389.00, "MYR", "FPX", "paid", "TXN-9002", "2026-12-21T14:20:00"),
+    ("PAY-003", "ORD-103", "CUST-003", 129.00, "MYR", "DuitNow", "paid", "TXN-9003", "2026-12-18T09:05:00"),
+    ("PAY-004", "ORD-110", "CUST-004", 199.00, "MYR", "Card", "paid", "TXN-9004", "2026-12-22T16:40:00"),
+]
+
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -49,6 +56,22 @@ def log_event(conn, event_type: str, reference_id: str, details: str):
         """,
         (event_type, reference_id, details, now),
     )
+
+
+def attach_payment_and_refunds(conn, order_row):
+    order_dict = dict(order_row)
+    payment = conn.execute(
+        "SELECT * FROM payments WHERE order_id = ?",
+        (order_dict["order_id"],),
+    ).fetchone()
+    refunds = conn.execute(
+        "SELECT * FROM refunds WHERE order_id = ? ORDER BY id DESC",
+        (order_dict["order_id"],),
+    ).fetchall()
+
+    order_dict["payment"] = dict(payment) if payment else None
+    order_dict["refunds"] = [dict(r) for r in refunds]
+    return order_dict
 
 
 def init_db():
@@ -74,6 +97,35 @@ def init_db():
                 eta TEXT NOT NULL,
                 can_cancel INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (customer_id) REFERENCES customers (customer_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS payments (
+                payment_id TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
+                customer_id TEXT,
+                amount REAL NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'MYR',
+                method TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'paid',
+                transaction_ref TEXT,
+                paid_at TEXT NOT NULL,
+                FOREIGN KEY (order_id) REFERENCES orders (order_id),
+                FOREIGN KEY (customer_id) REFERENCES customers (customer_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS refunds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                refund_id TEXT UNIQUE NOT NULL,
+                payment_id TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                amount REAL NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'approved',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (payment_id) REFERENCES payments (payment_id),
+                FOREIGN KEY (order_id) REFERENCES orders (order_id)
             )
         """)
         conn.execute("""
@@ -123,7 +175,6 @@ def init_db():
             )
         """)
 
-        # Seed customers
         if conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0] == 0:
             conn.executemany(
                 """
@@ -133,7 +184,6 @@ def init_db():
                 SEED_CUSTOMERS,
             )
 
-        # Seed orders
         if conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0:
             for order_id, customer_id, customer, item, amount, status, eta, can_cancel in SEED_ORDERS:
                 conn.execute(
@@ -143,6 +193,18 @@ def init_db():
                     """,
                     (order_id, normalize_id(order_id), customer_id, customer, item, amount, status, eta, can_cancel),
                 )
+
+        if conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0:
+            conn.executemany(
+                """
+                INSERT INTO payments (
+                    payment_id, order_id, customer_id, amount, currency,
+                    method, status, transaction_ref, paid_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                SEED_PAYMENTS,
+            )
 
         conn.commit()
 
@@ -182,15 +244,13 @@ def get_customer(query):
     return jsonify(dict(row))
 
 
-# --- ORDERS ---
+# --- ORDERS (WITH NESTED PAYMENT & REFUNDS) ---
 @app.route("/api/orders", methods=["GET"])
 def list_orders():
     with get_db() as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute("SELECT * FROM orders ORDER BY order_id ASC").fetchall()
-        ]
-    return jsonify({"orders": rows})
+        rows = conn.execute("SELECT * FROM orders ORDER BY order_id ASC").fetchall()
+        orders = [attach_payment_and_refunds(conn, r) for r in rows]
+    return jsonify({"orders": orders})
 
 
 @app.route("/api/orders/<order_id>", methods=["GET"])
@@ -207,9 +267,11 @@ def get_order(order_id):
         ).fetchone()
         if not row:
             return jsonify({"error": f"Order {order_id} not found."}), 404
+
+        order_payload = attach_payment_and_refunds(conn, row)
         log_event(conn, "ORDER_LOOKUP", row["order_id"], f"Status: {row['status']}")
         conn.commit()
-    return jsonify(dict(row))
+    return jsonify(order_payload)
 
 
 @app.route("/api/orders/<order_id>/cancel", methods=["POST"])
@@ -222,7 +284,11 @@ def cancel_order(order_id):
         if not row:
             return jsonify({"error": f"Order {order_id} not found."}), 404
         if row["status"] == "Cancelled":
-            return jsonify({"message": "Order is already cancelled.", "order": dict(row)}), 200
+            updated = conn.execute("SELECT * FROM orders WHERE order_id = ?", (row["order_id"],)).fetchone()
+            return jsonify({
+                "message": "Order is already cancelled.",
+                "order": attach_payment_and_refunds(conn, updated),
+            }), 200
         if not row["can_cancel"]:
             return jsonify({
                 "error": f"Order {row['order_id']} cannot be cancelled because status is '{row['status']}'.",
@@ -235,9 +301,105 @@ def cancel_order(order_id):
         )
         log_event(conn, "ORDER_CANCELLED", row["order_id"], f"Cancelled {row['item']} (RM {row['amount']:.2f})")
         updated = conn.execute("SELECT * FROM orders WHERE order_id = ?", (row["order_id"],)).fetchone()
+        order_payload = attach_payment_and_refunds(conn, updated)
         conn.commit()
 
-    return jsonify({"message": f"Order {row['order_id']} cancelled.", "order": dict(updated)}), 200
+    return jsonify({"message": f"Order {row['order_id']} cancelled.", "order": order_payload}), 200
+
+
+# --- PAYMENTS & REFUNDS ---
+@app.route("/api/payments/order/<order_id>", methods=["GET"])
+def get_payment_by_order(order_id):
+    cleaned = normalize_id(order_id)
+    with get_db() as conn:
+        order = conn.execute(
+            "SELECT order_id FROM orders WHERE normalized_id = ?", (cleaned,)
+        ).fetchone()
+        if not order:
+            return jsonify({"error": f"Order {order_id} not found."}), 404
+
+        payment = conn.execute(
+            "SELECT * FROM payments WHERE order_id = ?", (order["order_id"],)
+        ).fetchone()
+        if not payment:
+            return jsonify({"error": f"No payment found for {order['order_id']}."}), 404
+
+        log_event(conn, "PAYMENT_LOOKUP", payment["payment_id"], f"Order {order['order_id']} ({payment['status']})")
+        conn.commit()
+    return jsonify(dict(payment))
+
+
+@app.route("/api/refunds", methods=["POST"])
+def create_refund():
+    data = request.get_json() or {}
+    order_id_raw = data.get("order_id", "")
+    reason = data.get("reason", "Customer requested refund")
+    cleaned = normalize_id(order_id_raw)
+    created_at = datetime.now().isoformat(timespec="seconds")
+
+    with get_db() as conn:
+        order = conn.execute(
+            "SELECT * FROM orders WHERE normalized_id = ?", (cleaned,)
+        ).fetchone()
+        if not order:
+            return jsonify({"error": f"Order {order_id_raw} not found."}), 404
+
+        payment = conn.execute(
+            "SELECT * FROM payments WHERE order_id = ?", (order["order_id"],)
+        ).fetchone()
+        if not payment:
+            return jsonify({"error": f"No payment record for {order['order_id']}."}), 404
+
+        if payment["status"] == "refunded":
+            return jsonify({"error": f"Payment {payment['payment_id']} is already refunded."}), 400
+
+        status = "approved" if order["status"] == "Cancelled" else "pending_review"
+        amount = float(data.get("amount") or payment["amount"])
+        if amount <= 0 or amount > payment["amount"]:
+            return jsonify({"error": "Invalid refund amount."}), 400
+
+        next_num = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM refunds").fetchone()[0]
+        refund_id = f"RFD-{next_num:03d}"
+
+        conn.execute(
+            """
+            INSERT INTO refunds (refund_id, payment_id, order_id, amount, reason, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (refund_id, payment["payment_id"], order["order_id"], amount, reason, status, created_at),
+        )
+
+        if status == "approved":
+            conn.execute(
+                "UPDATE payments SET status = 'refunded' WHERE payment_id = ?",
+                (payment["payment_id"],),
+            )
+
+        log_event(
+            conn,
+            "REFUND_CREATED",
+            refund_id,
+            f"{order['order_id']} - {payment['currency']} {amount:.2f} ({status})",
+        )
+        updated_order = conn.execute(
+            "SELECT * FROM orders WHERE order_id = ?", (order["order_id"],)
+        ).fetchone()
+        conn.commit()
+
+    return jsonify({
+        "message": f"Refund {refund_id} recorded ({status}).",
+        "refund": {
+            "refund_id": refund_id,
+            "payment_id": payment["payment_id"],
+            "order_id": order["order_id"],
+            "amount": amount,
+            "currency": payment["currency"],
+            "reason": reason,
+            "status": status,
+            "created_at": created_at,
+        },
+        "order": attach_payment_and_refunds(conn, updated_order) if False else None,
+    }), 201
 
 
 # --- TICKETS ---
@@ -354,11 +516,13 @@ def schedule_callback():
 # --- DEBUG / INSPECTOR ---
 @app.route("/api/debug", methods=["GET"])
 def debug_state():
-    """Inspect all 6 SQLite tables."""
+    """Inspect all 8 SQLite tables."""
     with get_db() as conn:
         return jsonify({
             "customers": [dict(r) for r in conn.execute("SELECT * FROM customers ORDER BY customer_id ASC").fetchall()],
             "orders": [dict(r) for r in conn.execute("SELECT * FROM orders ORDER BY order_id ASC").fetchall()],
+            "payments": [dict(r) for r in conn.execute("SELECT * FROM payments ORDER BY payment_id ASC").fetchall()],
+            "refunds": [dict(r) for r in conn.execute("SELECT * FROM refunds ORDER BY id DESC").fetchall()],
             "tickets": [dict(r) for r in conn.execute("SELECT * FROM tickets ORDER BY id DESC").fetchall()],
             "escalations": [dict(r) for r in conn.execute("SELECT * FROM escalations ORDER BY id DESC").fetchall()],
             "outbound_calls": [dict(r) for r in conn.execute("SELECT * FROM outbound_calls ORDER BY id DESC").fetchall()],
