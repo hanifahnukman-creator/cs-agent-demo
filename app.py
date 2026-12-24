@@ -82,6 +82,22 @@ def init_db():
 init_db()
 
 
+@app.route("/api/orders", methods=["GET"])
+def list_orders():
+    with get_db() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT order_id, normalized_id, customer, item, status, eta
+                FROM orders
+                ORDER BY order_id ASC
+                """
+            ).fetchall()
+        ]
+    return jsonify({"orders": rows})
+
+
 @app.route("/api/orders/<order_id>", methods=["GET"])
 def get_order(order_id):
     cleaned = normalize_id(order_id)
@@ -163,8 +179,18 @@ def escalate():
 
 @app.route("/api/debug", methods=["GET"])
 def debug_state():
-    """Quick way to inspect tickets and escalations stored in SQLite."""
+    """Quick way to inspect orders, tickets, and escalations stored in SQLite."""
     with get_db() as conn:
+        orders = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT order_id, normalized_id, customer, item, status, eta
+                FROM orders
+                ORDER BY order_id ASC
+                """
+            ).fetchall()
+        ]
         tickets = [
             dict(r)
             for r in conn.execute(
@@ -177,7 +203,11 @@ def debug_state():
                 "SELECT escalation_id, reason, summary, created_at FROM escalations ORDER BY id DESC"
             ).fetchall()
         ]
-    return jsonify({"tickets": tickets, "escalations": escalations})
+    return jsonify({
+        "orders": orders,
+        "tickets": tickets,
+        "escalations": escalations,
+    })
 
 
 @app.route("/")
