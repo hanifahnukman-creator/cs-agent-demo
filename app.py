@@ -36,11 +36,12 @@ SEED_PAYMENTS = [
     ("PAY-004", "ORD-110", "CUST-004", 199.00, "MYR", "Card", "paid", "TXN-9004", "2026-12-22T16:40:00"),
 ]
 
+# Option A: Standalone overdue invoices (order_id=None) so they don't conflict with paid orders
 SEED_INVOICES = [
-    ("INV-201", "CUST-001", "ORD-101", 89.00, "MYR", "2026-12-15", "overdue"),
+    ("INV-201", "CUST-001", None, 89.00, "MYR", "2026-12-15", "overdue"),
     ("INV-202", "CUST-002", "ORD-102", 389.00, "MYR", "2026-12-30", "paid"),
     ("INV-203", "CUST-003", "ORD-103", 129.00, "MYR", "2026-12-20", "paid"),
-    ("INV-204", "CUST-004", "ORD-110", 55.00, "MYR", "2026-12-21", "overdue"),
+    ("INV-204", "CUST-004", None, 55.00, "MYR", "2026-12-21", "overdue"),
 ]
 
 VALID_TICKET_STATUSES = {"open", "in_progress", "resolved", "closed"}
