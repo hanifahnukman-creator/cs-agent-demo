@@ -417,20 +417,27 @@
     const clearBtn = document.getElementById("clearBtn");
     const textForm = document.getElementById("textForm");
     const textInput = document.getElementById("textInput");
-    const sendBtn = document.getElementById("sendBtn");
     const statusEl = document.getElementById("status");
     const statusPill = document.getElementById("statusPill");
     const transcriptEl = document.getElementById("transcript");
     const toolLogEl = document.getElementById("toolLog");
 
+    const INPUT_RATE = 16000;
+    const OUTPUT_RATE = 24000;
+    const JITTER_BUFFER_SEC = 0.08;
+
     let ws = null;
-    let audioCtx = null;
+    let playCtx = null;
     let aiGain = null;
+    let micCtx = null;
     let micStream = null;
+    let micSource = null;
     let processor = null;
+    let silentSink = null;
     let nextPlayTime = 0;
-    let agentSpeakingUntil = 0;
+    let agentAudioActive = false;
     let activeSources = [];
+    let lastRenderedMsg = { role: "", content: "", at: 0 };
 
     const PATIENT_PROMPT = [
       "You are a calm, patient customer service agent.",
@@ -458,6 +465,18 @@
     }
 
     function addTranscript(role, content) {
+      const clean = (content || "").trim();
+      if (!clean) return;
+      const now = performance.now();
+      if (
+        lastRenderedMsg.role === role &&
+        lastRenderedMsg.content === clean &&
+        now - lastRenderedMsg.at < 2500
+      ) {
+        return;
+      }
+      lastRenderedMsg = { role, content: clean, at: now };
+
       removeEmptyState(transcriptEl);
       const div = document.createElement("div");
       div.className = `msg ${role}`;
@@ -465,7 +484,7 @@
       meta.className = "msg-meta";
       meta.innerHTML = `<span>${role === "user" ? "YOU" : "AGENT"}</span><span>${timeNow()}</span>`;
       const body = document.createElement("div");
-      body.textContent = content;
+      body.textContent = clean;
       div.appendChild(meta);
       div.appendChild(body);
       transcriptEl.appendChild(div);
@@ -488,9 +507,30 @@
     }
 
     clearBtn.onclick = () => {
+      lastRenderedMsg = { role: "", content: "", at: 0 };
       transcriptEl.innerHTML = `<div class="empty-state">Transcript cleared. Start a call to talk again.</div>`;
       toolLogEl.innerHTML = `<div class="empty-state">Tool logs cleared.</div>`;
     };
+
+    function downsampleTo16k(float32Array, inputRate) {
+      if (inputRate === INPUT_RATE) return float32Array;
+      const ratio = inputRate / INPUT_RATE;
+      const outLength = Math.round(float32Array.length / ratio);
+      const out = new Float32Array(outLength);
+      let pos = 0;
+      for (let i = 0; i < outLength; i++) {
+        const nextPos = Math.round((i + 1) * ratio);
+        let sum = 0;
+        let count = 0;
+        for (let j = pos; j < nextPos && j < float32Array.length; j++) {
+          sum += float32Array[j];
+          count++;
+        }
+        out[i] = count ? sum / count : 0;
+        pos = nextPos;
+      }
+      return out;
+    }
 
     function floatTo16BitPCM(float32Array) {
       const buffer = new ArrayBuffer(float32Array.length * 2);
@@ -507,31 +547,41 @@
         try { src.stop(); } catch (_) {}
       });
       activeSources = [];
-      if (audioCtx) nextPlayTime = audioCtx.currentTime;
+      agentAudioActive = false;
+      if (playCtx) nextPlayTime = playCtx.currentTime;
     }
 
-    function playPCM16(arrayBuffer, sampleRate = 24000) {
-      if (!audioCtx || !aiGain) return;
+    function playPCM16(arrayBuffer, sampleRate = OUTPUT_RATE) {
+      if (!playCtx || !aiGain) return;
       const int16 = new Int16Array(arrayBuffer);
+      if (!int16.length) return;
+
       const float32 = new Float32Array(int16.length);
       for (let i = 0; i < int16.length; i++) {
         float32[i] = int16[i] / 0x8000;
       }
-      const audioBuffer = audioCtx.createBuffer(1, float32.length, sampleRate);
+
+      const audioBuffer = playCtx.createBuffer(1, float32.length, sampleRate);
       audioBuffer.getChannelData(0).set(float32);
-      const src = audioCtx.createBufferSource();
+
+      const src = playCtx.createBufferSource();
       src.buffer = audioBuffer;
       src.connect(aiGain);
 
-      const now = audioCtx.currentTime;
-      if (nextPlayTime < now) nextPlayTime = now;
+      const now = playCtx.currentTime;
+      if (nextPlayTime <= now) {
+        nextPlayTime = now + JITTER_BUFFER_SEC;
+      }
       src.start(nextPlayTime);
       nextPlayTime += audioBuffer.duration;
-      agentSpeakingUntil = Math.max(agentSpeakingUntil, performance.now()) + audioBuffer.duration * 1000;
+      agentAudioActive = true;
 
       activeSources.push(src);
       src.onended = () => {
         activeSources = activeSources.filter((s) => s !== src);
+        if (!activeSources.length && playCtx && playCtx.currentTime >= nextPlayTime - 0.02) {
+          agentAudioActive = false;
+        }
       };
     }
 
@@ -587,11 +637,10 @@
       }
 
       stopAgentAudio();
-      addTranscript("user", trimmed);
-
+      // Do not call addTranscript here; Deepgram emits ConversationText for user turns.
       ws.send(JSON.stringify({
         type: "InjectUserMessage",
-        content: trimmed
+        content: trimmed,
       }));
     }
 
@@ -601,6 +650,36 @@
       textInput.value = "";
       textInput.focus();
     });
+
+    async function cleanupAudio() {
+      stopAgentAudio();
+      if (processor) {
+        processor.onaudioprocess = null;
+        try { processor.disconnect(); } catch (_) {}
+        processor = null;
+      }
+      if (micSource) {
+        try { micSource.disconnect(); } catch (_) {}
+        micSource = null;
+      }
+      if (silentSink) {
+        try { silentSink.disconnect(); } catch (_) {}
+        silentSink = null;
+      }
+      if (micStream) {
+        micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
+      }
+      if (micCtx) {
+        try { await micCtx.close(); } catch (_) {}
+        micCtx = null;
+      }
+      if (playCtx) {
+        try { await playCtx.close(); } catch (_) {}
+        playCtx = null;
+        aiGain = null;
+      }
+    }
 
     startBtn.onclick = async () => {
       startBtn.disabled = true;
@@ -615,19 +694,20 @@
         return;
       }
 
-      audioCtx = new AudioContext({ sampleRate: 16000 });
-      aiGain = audioCtx.createGain();
+      playCtx = new AudioContext({ sampleRate: OUTPUT_RATE });
+      aiGain = playCtx.createGain();
       aiGain.gain.value = 1;
-      aiGain.connect(audioCtx.destination);
-      nextPlayTime = audioCtx.currentTime;
+      aiGain.connect(playCtx.destination);
+      nextPlayTime = playCtx.currentTime;
 
+      micCtx = new AudioContext();
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
           channelCount: 1,
-        }
+        },
       });
 
       ws = new WebSocket("wss://agent.deepgram.com/v1/agent/converse", ["token", key]);
@@ -638,8 +718,8 @@
         ws.send(JSON.stringify({
           type: "Settings",
           audio: {
-            input: { encoding: "linear16", sample_rate: 16000 },
-            output: { encoding: "linear16", sample_rate: 24000, container: "none" }
+            input: { encoding: "linear16", sample_rate: INPUT_RATE },
+            output: { encoding: "linear16", sample_rate: OUTPUT_RATE, container: "none" },
           },
           agent: {
             greeting: "Hi! Thanks for calling support. How can I help you today?",
@@ -655,8 +735,8 @@
                   parameters: {
                     type: "object",
                     properties: { order_id: { type: "string" } },
-                    required: ["order_id"]
-                  }
+                    required: ["order_id"],
+                  },
                 },
                 {
                   name: "create_ticket",
@@ -666,10 +746,10 @@
                     properties: {
                       customer_name: { type: "string" },
                       issue: { type: "string" },
-                      summary: { type: "string" }
+                      summary: { type: "string" },
                     },
-                    required: ["customer_name", "issue", "summary"]
-                  }
+                    required: ["customer_name", "issue", "summary"],
+                  },
                 },
                 {
                   name: "escalate_to_human",
@@ -678,37 +758,43 @@
                     type: "object",
                     properties: {
                       reason: { type: "string" },
-                      summary: { type: "string" }
+                      summary: { type: "string" },
                     },
-                    required: ["reason", "summary"]
+                    required: ["reason", "summary"],
                   },
-                  defer_until_eot: true
-                }
-              ]
-            }
-          }
+                  defer_until_eot: true,
+                },
+              ],
+            },
+          },
         }));
       };
 
       ws.onmessage = (event) => {
         if (event.data instanceof ArrayBuffer) {
-          playPCM16(event.data, 24000);
+          playPCM16(event.data, OUTPUT_RATE);
           return;
         }
         const msg = JSON.parse(event.data);
         if (msg.type === "SettingsApplied") {
           setStatus("Live · Open Mic", "live");
-          const source = audioCtx.createMediaStreamSource(micStream);
-          processor = audioCtx.createScriptProcessor(4096, 1, 1);
-          source.connect(processor);
-          processor.connect(audioCtx.destination);
+          micSource = micCtx.createMediaStreamSource(micStream);
+          processor = micCtx.createScriptProcessor(4096, 1, 1);
+          silentSink = micCtx.createGain();
+          silentSink.gain.value = 0;
+
+          micSource.connect(processor);
+          processor.connect(silentSink);
+          silentSink.connect(micCtx.destination);
+
           processor.onaudioprocess = (e) => {
             if (!ws || ws.readyState !== WebSocket.OPEN) return;
-            const input = e.inputBuffer.getChannelData(0);
-            ws.send(floatTo16BitPCM(input));
+            const raw = e.inputBuffer.getChannelData(0);
+            const pcm16k = downsampleTo16k(raw, micCtx.sampleRate);
+            ws.send(floatTo16BitPCM(pcm16k));
           };
         } else if (msg.type === "UserStartedSpeaking") {
-          if (performance.now() - (agentSpeakingUntil - 1200) > 600) {
+          if (agentAudioActive) {
             stopAgentAudio();
           }
         } else if (msg.type === "ConversationText") {
@@ -725,20 +811,17 @@
         setStatus("WebSocket error", "error");
       };
 
-      ws.onclose = (event) => {
-        stopAgentAudio();
+      ws.onclose = async (event) => {
+        await cleanupAudio();
         setStatus(`Disconnected (${event.code}${event.reason ? `: ${event.reason}` : ""})`, "");
         startBtn.disabled = false;
         stopBtn.disabled = true;
       };
     };
 
-    stopBtn.onclick = () => {
-      stopAgentAudio();
-      if (processor) processor.disconnect();
-      if (micStream) micStream.getTracks().forEach((t) => t.stop());
+    stopBtn.onclick = async () => {
       if (ws) ws.close();
-      if (audioCtx) audioCtx.close();
+      await cleanupAudio();
     };
   </script>
 </body>
