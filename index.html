@@ -841,15 +841,24 @@
       callbackListEl.innerHTML = "";
       rows.slice(0, 12).forEach((cb) => {
         const id = cb.call_id;
-        const status = cb.status || "";
-        const badgeClass = status === "do_not_call" ? "dnc" : status.includes("completed") ? "done" : "";
+        const status = String(cb.status || "");
+        const statusLower = status.toLowerCase();
+        const outcomeLower = String(cb.outcome || "").toLowerCase();
+        const attempts = Number(cb.attempt_count ?? 0);
+        const maxAttempts = Number(cb.max_attempts ?? 3);
+
+        const isDnc = statusLower === "do_not_call" || outcomeLower === "opt_out";
+        const isDone = statusLower === "completed" || outcomeLower === "paid";
+        const isMaxed = statusLower === "simulated_completed" || attempts >= maxAttempts;
+
+        const badgeClass = isDnc ? "dnc" : (isDone || statusLower.includes("completed") ? "done" : "");
         const row = document.createElement("div");
         row.className = "cb-row";
         row.innerHTML = `
           <div>
             <strong>${id}</strong> · ${cb.customer_name || "-"} (${cb.phone || "-"})
             <span class="badge ${badgeClass}">${status || "queued"}</span>
-            <div class="cb-meta">${cb.task_type || "callback"} · ref: ${cb.reference_id || "-"} · attempts: ${cb.attempt_count ?? 0}/${cb.max_attempts ?? 3} · outcome: ${cb.outcome || "pending"}</div>
+            <div class="cb-meta">${cb.task_type || "callback"} · ref: ${cb.reference_id || "-"} · attempts: ${attempts}/${maxAttempts} · outcome: ${cb.outcome || "pending"}</div>
           </div>
           <div class="btn-group"></div>
         `;
@@ -858,7 +867,7 @@
         const dialBtn = document.createElement("button");
         dialBtn.className = "mini-btn";
         dialBtn.textContent = "Dry-Run Dial";
-        dialBtn.disabled = status === "do_not_call";
+        dialBtn.disabled = isDnc || isDone || isMaxed;
         dialBtn.onclick = async () => {
           const res = await apiFetch(`/api/callbacks/${encodeURIComponent(id)}/dial`, {
             method: "POST",
@@ -897,9 +906,14 @@
         delBtn.textContent = "Delete";
         delBtn.onclick = async () => {
           if (!confirm(`Delete outbound task ${id}?`)) return;
-          const res = await apiFetch(`/api/callbacks/${encodeURIComponent(id)}`, {
+          let res = await apiFetch(`/api/callbacks/${encodeURIComponent(id)}`, {
             method: "DELETE",
           });
+          if (res.status === 405) {
+            res = await apiFetch(`/api/callbacks/${encodeURIComponent(id)}/delete`, {
+              method: "POST",
+            });
+          }
           addToolLog(`DELETE · ${id}`, res);
           loadCallbacks();
         };
