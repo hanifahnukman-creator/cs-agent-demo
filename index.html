@@ -386,12 +386,6 @@
       font-size: 12px;
     }
 
-    .cb-list {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
     .cb-row {
       display: flex;
       align-items: center;
@@ -569,8 +563,11 @@
       "You are a senior customer support voice agent.",
       "Keep replies concise, calm, and natural for voice (1-2 sentences unless summarizing).",
       "Wait for the user to finish speaking; brief pauses while reading an order or invoice ID are normal.",
+      "SOURCE OF TRUTH: Never take a user's claim about an order status, cancellation, refund, or invoice as fact. ALWAYS call check_order_status or get_overdue_invoices first before agreeing, apologizing, or confirming.",
+      "If a user says an order is cancelled/refunded/paid but the tool shows a different status, calmly state the exact status returned by the tool.",
+      "If the user does not give an order_id or invoice_id, ask for it before claiming anything about their account.",
       "GUARDRAILS: Before cancelling an order or issuing a refund, confirm customer_id/name and ask for explicit confirmation.",
-      "Never guess order IDs, invoice IDs, or refund limits. Always call the matching tool.",
+      "Never guess order IDs, invoice IDs, or refund limits. Only state facts returned by tools in this session.",
       "Normalize spoken IDs like 'O R D one zero two' to ORD-102 and 'I N V two zero four' to INV-204."
     ].join(" ");
 
@@ -973,7 +970,7 @@
               functions: [
                 {
                   name: "check_order_status",
-                  description: "Look up an order by exact order_id (format ORD-###).",
+                  description: "Look up the real status of an order by exact order_id (format ORD-###). Call this EVERY time a user asks about OR claims an order's status (e.g., cancelled, shipped, delayed, refunded) before responding.",
                   parameters: { type: "object", properties: { order_id: { type: "string" } }, required: ["order_id"] }
                 },
                 {
