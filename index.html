@@ -23,7 +23,7 @@
       --tool-border: rgba(129, 140, 248, 0.28);
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
 
     body {
       margin: 0;
@@ -248,6 +248,37 @@
       gap: 10px;
     }
 
+    .chat-bar {
+      display: flex;
+      gap: 8px;
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.7);
+    }
+
+    #textInput {
+      flex: 1;
+      padding: 9px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13.5px;
+      outline: none;
+    }
+
+    #textInput:focus {
+      border-color: var(--accent);
+    }
+
+    #sendBtn {
+      padding: 9px 14px;
+      border-radius: 9px;
+      background: var(--accent);
+      color: #062033;
+      font-size: 13px;
+    }
+
     .empty-state {
       margin: auto;
       text-align: center;
@@ -351,6 +382,15 @@
             Click <strong>Start Call</strong> to begin speaking with the support agent.
           </div>
         </div>
+        <form id="textForm" class="chat-bar">
+          <input
+            id="textInput"
+            type="text"
+            placeholder='Type a message (e.g. "Check order ORD-102")...'
+            autocomplete="off"
+          />
+          <button id="sendBtn" type="submit">Send</button>
+        </form>
       </section>
 
       <section class="panel">
@@ -375,6 +415,9 @@
     const startBtn = document.getElementById("startBtn");
     const stopBtn = document.getElementById("stopBtn");
     const clearBtn = document.getElementById("clearBtn");
+    const textForm = document.getElementById("textForm");
+    const textInput = document.getElementById("textInput");
+    const sendBtn = document.getElementById("sendBtn");
     const statusEl = document.getElementById("status");
     const statusPill = document.getElementById("statusPill");
     const transcriptEl = document.getElementById("transcript");
@@ -533,6 +576,31 @@
         }));
       }
     }
+
+    function sendTypedMessage(text) {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        addToolLog("TEXT_INPUT", "Start Call first so the agent WebSocket is connected.");
+        return;
+      }
+
+      stopAgentAudio();
+      addTranscript("user", trimmed);
+
+      ws.send(JSON.stringify({
+        type: "InjectUserMessage",
+        content: trimmed
+      }));
+    }
+
+    textForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      sendTypedMessage(textInput.value);
+      textInput.value = "";
+      textInput.focus();
+    });
 
     startBtn.onclick = async () => {
       startBtn.disabled = true;
