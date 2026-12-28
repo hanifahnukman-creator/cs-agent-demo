@@ -202,6 +202,11 @@
       font-weight: 500;
     }
     .secondary-btn:hover:not(:disabled) { color: var(--text); border-color: rgba(148, 163, 184, 0.45); }
+    .secondary-btn.active {
+      color: #e0f2fe;
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.45);
+    }
 
     .mini-btn {
       padding: 5px 9px;
@@ -446,14 +451,15 @@
       <div class="btn-group">
         <button id="startBtn">Start Call</button>
         <button id="stopBtn" disabled>End Call</button>
-        <button id="clearBtn" class="secondary-btn">Clear</button>
-        <button id="newCallBtn" class="secondary-btn">New Call ID</button>
+        <button id="bargeBtn" class="secondary-btn active" type="button">Barge-In: ON</button>
+        <button id="clearBtn" class="secondary-btn" type="button">Clear</button>
+        <button id="newCallBtn" class="secondary-btn" type="button">New Call ID</button>
       </div>
       <div class="chips">
-        <button class="chip" data-prompt="Check order ORD-102">Check ORD-102</button>
-        <button class="chip" data-prompt="Do I have any overdue invoices right now?">Overdue Invoices</button>
-        <button class="chip" data-prompt="I'm Siti (CUST-002). Please cancel order ORD-102.">Cancel ORD-102</button>
-        <button class="chip" data-prompt="Schedule an overdue bill callback for Aiman at +60123456701 for INV-204.">Queue Callback</button>
+        <button class="chip" type="button" data-prompt="Check order ORD-102">Check ORD-102</button>
+        <button class="chip" type="button" data-prompt="Do I have any overdue invoices right now?">Overdue Invoices</button>
+        <button class="chip" type="button" data-prompt="I'm Siti (CUST-002). Please cancel order ORD-102.">Cancel ORD-102</button>
+        <button class="chip" type="button" data-prompt="Schedule an overdue bill callback for Aiman at +60123456701 for INV-204.">Queue Callback</button>
       </div>
     </div>
 
@@ -461,7 +467,7 @@
       <section class="panel">
         <div class="panel-header">
           <h2>Live Transcript</h2>
-          <span class="hint">Smart scroll enabled</span>
+          <span class="hint">Smart scroll &amp; 400 ms barge-in guard</span>
         </div>
         <div id="transcript" class="panel-body">
           <div class="empty-state">
@@ -495,7 +501,7 @@
     <section class="panel compact">
       <div class="panel-header">
         <h2>Outbound Call Queue</h2>
-        <button id="refreshQueueBtn" class="secondary-btn">Refresh</button>
+        <button id="refreshQueueBtn" class="secondary-btn" type="button">Refresh</button>
       </div>
       <form id="queueForm" class="queue-form">
         <input id="cbName" placeholder="Customer name" value="Aiman" required />
@@ -522,6 +528,7 @@
   <script>
     const startBtn = document.getElementById("startBtn");
     const stopBtn = document.getElementById("stopBtn");
+    const bargeBtn = document.getElementById("bargeBtn");
     const clearBtn = document.getElementById("clearBtn");
     const newCallBtn = document.getElementById("newCallBtn");
     const refreshQueueBtn = document.getElementById("refreshQueueBtn");
@@ -538,6 +545,7 @@
     const INPUT_RATE = 16000;
     const OUTPUT_RATE = 24000;
     const JITTER_BUFFER_SEC = 0.1;
+    const BARGE_IN_DELAY_MS = 400;
 
     let currentCallId = makeCallId();
     callIdTag.textContent = currentCallId;
@@ -554,6 +562,8 @@
     let agentAudioActive = false;
     let activeSources = [];
     let lastRenderedMsg = { role: "", content: "", at: 0 };
+    let bargeInEnabled = true;
+    let bargeInTimer = null;
 
     const AGENT_PROMPT = [
       "You are a senior customer support voice agent.",
@@ -644,6 +654,14 @@
       if (stick) toolLogEl.scrollTop = toolLogEl.scrollHeight;
     }
 
+    bargeBtn.onclick = () => {
+      bargeInEnabled = !bargeInEnabled;
+      bargeBtn.textContent = `Barge-In: ${bargeInEnabled ? "ON" : "OFF"}`;
+      bargeBtn.classList.toggle("active", bargeInEnabled);
+      if (!bargeInEnabled) clearBargeInTimer();
+      addToolLog("AUDIO_GUARD", `Barge-In ${bargeInEnabled ? "enabled" : "disabled"}`);
+    };
+
     clearBtn.onclick = () => {
       lastRenderedMsg = { role: "", content: "", at: 0 };
       transcriptEl.innerHTML = `<div class="empty-state">Transcript cleared.</div>`;
@@ -685,7 +703,15 @@
       return buffer;
     }
 
+    function clearBargeInTimer() {
+      if (bargeInTimer) {
+        clearTimeout(bargeInTimer);
+        bargeInTimer = null;
+      }
+    }
+
     function stopAgentAudio() {
+      clearBargeInTimer();
       activeSources.forEach((src) => { try { src.stop(); } catch (_) {} });
       activeSources = [];
       agentAudioActive = false;
@@ -1039,9 +1065,20 @@
             ws.send(floatTo16BitPCM(downsampleTo16k(e.inputBuffer.getChannelData(0), micCtx.sampleRate)));
           };
         } else if (msg.type === "UserStartedSpeaking") {
-          if (agentAudioActive) stopAgentAudio();
+          if (!bargeInEnabled || !agentAudioActive) return;
+          clearBargeInTimer();
+          bargeInTimer = setTimeout(() => {
+            if (agentAudioActive) stopAgentAudio();
+          }, BARGE_IN_DELAY_MS);
         } else if (msg.type === "ConversationText") {
-          addTranscript(msg.role, msg.content);
+          const text = (msg.content || "").trim();
+          if (msg.role === "user" && text && agentAudioActive && bargeInEnabled) {
+            clearBargeInTimer();
+            if (text.split(/\s+/).length >= 2) {
+              stopAgentAudio();
+            }
+          }
+          addTranscript(msg.role, text);
         } else if (msg.type === "FunctionCallRequest" && msg.functions) {
           msg.functions.forEach(handleToolCall);
         } else if (msg.type === "Error") {
