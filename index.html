@@ -219,6 +219,8 @@
     .mini-btn:hover:not(:disabled) { border-color: var(--accent); }
     .mini-btn.ok { background: rgba(34, 197, 94, 0.16); color: #bbf7d0; border-color: rgba(34, 197, 94, 0.35); }
     .mini-btn.warn { background: rgba(239, 68, 68, 0.16); color: #fecaca; border-color: rgba(239, 68, 68, 0.35); }
+    .mini-btn.del { background: rgba(15, 23, 42, 0.9); color: #fca5a5; border-color: rgba(248, 113, 113, 0.28); }
+    .mini-btn.del:hover:not(:disabled) { background: rgba(239, 68, 68, 0.24); border-color: rgba(239, 68, 68, 0.55); }
 
     .hint {
       font-size: 12px;
@@ -890,7 +892,19 @@
           loadCallbacks();
         };
 
-        btns.append(dialBtn, paidBtn, optOutBtn);
+        const delBtn = document.createElement("button");
+        delBtn.className = "mini-btn del";
+        delBtn.textContent = "Delete";
+        delBtn.onclick = async () => {
+          if (!confirm(`Delete outbound task ${id}?`)) return;
+          const res = await apiFetch(`/api/callbacks/${encodeURIComponent(id)}`, {
+            method: "DELETE",
+          });
+          addToolLog(`DELETE · ${id}`, res);
+          loadCallbacks();
+        };
+
+        btns.append(dialBtn, paidBtn, optOutBtn, delBtn);
         callbackListEl.appendChild(row);
       });
     }
